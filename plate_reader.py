@@ -398,7 +398,7 @@ def ler_texto(crop_rgb, processed_images):
 # ─── Mapa de caracteres ambíguos ───
 # (caractere_lido -> possível_correção)
 _CHARS_AMBIGUOS = {
-    '0': 'O', '1': 'I', '2': 'Z', '4': 'A', '5': 'S', '6': 'G', '8': 'B',
+    '0': 'O', '1': 'L', '2': 'Z', '4': 'A', '5': 'S', '6': 'G', '8': 'B',
     'I': '1', 'L': '1', 'O': '0', 'S': '5', 'Z': '2', 'B': '8', 'G': '6',
     'Q': '0',  # Q lido como 0
 }
@@ -412,7 +412,7 @@ _CONFUSOES_OCR = [
     ('S', '5'), ('5', 'S'),
     ('B', '8'), ('8', 'B'),
     ('G', '6'), ('6', 'G'),
-    ('L', '1'),
+    ('L', '1'), ('1', 'L'),
     ('I', '3'), ('3', 'I'),  # I e 3 confundem-se em matrículas desgastadas
     ('E', '3'), ('3', 'E'),
     ('F', '1'),
@@ -436,14 +436,14 @@ def _corrigir_grupo(grupo, tipo_esperado):
     # Corrigir caractere ambíguo para numérico
     def _num(ch):
         mapa = {'I':'3','1':'3','Z':'2','2':'2','O':'0','0':'0',
-                'S':'5','5':'3','B':'8','8':'8','G':'6','6':'6',
+                'S':'5','5':'3','8':'8','G':'6','6':'6',
                 'L':'1','E':'3','3':'3','T':'1','l':'3','e':'3',
                 'F':'3','f':'3'}
         return mapa.get(ch, ch)
 
     # Corrigir caractere ambíguo para letra
     def _let(ch):
-        mapa = {'1':'I','I':'I','0':'Q','O':'O','2':'Z','Z':'Z',
+        mapa = {'1':'L','I':'I','0':'O','O':'O','2':'Z','Z':'Z',
                 '5':'S','S':'S','8':'B','B':'B','6':'G','G':'G',
                 '3':'E','E':'E','L':'L','l':'L','e':'E'}
         return mapa.get(ch, ch)
@@ -476,15 +476,173 @@ def _grupo_homogeneo(grupo):
     return grupo.isalpha() or grupo.isdigit()
 
 
+# Códigos de distrito para galeras (reboques) — Portugal
+_DISTRITOS_GALERAS = [
+    'A', 'AV', 'BE', 'BN', 'BR', 'C', 'CB', 'FA', 'G', 'L', 'LE',
+    'P', 'PT', 'SA', 'SE', 'VC', 'VI', 'VR'
+]
+
+
+def _formato_galeras(texto):
+    """
+    Tenta encaixar como matrícula de galera (reboque).
+    Formato: AA-NNNNNN (1-2 letras + 1-6 números)
+    """
+    texto = texto.upper().replace('-', '').replace(' ', '')
+    texto = re.sub(r'[^A-Z0-9]', '', texto)
+
+    if len(texto) < 2:
+        return None
+
+    # Remover caracteres de ruído no INÍCIO (letras não ambíguas que não são distrito)
+    # e no FIM (letras que não fazem parte da matrícula)
+    chars_ambig_numeros = set('OIZSGBL')
+    while len(texto) > 2:
+        first = texto[0]
+        if first.isalpha() and first not in [d[0] for d in _DISTRITOS_GALERAS]:
+            texto = texto[1:]
+        else:
+            break
+    # Remover letras não ambíguas no fim (ruído tipo 'C', 'X', etc)
+    while len(texto) > 2:
+        last = texto[-1]
+        if last.isalpha() and last.upper() not in chars_ambig_numeros:
+            texto = texto[:-1]
+        else:
+            break
+
+    # Galeras têm formato LETRAS + NÚMEROS (tudo letras primeiro, depois números)
+    # Se houver letras depois de números, não é galera
+    primeiro_num = -1
+    for idx, ch in enumerate(texto):
+        if ch.isdigit():
+            primeiro_num = idx
+            break
+    if primeiro_num == -1:
+        return None  # só letras, não é galera
+    # Verificar se há letras DEPOIS do primeiro número
+    # As galeras têm formato LETRAS + NUMEROS (sem letras na parte numerica)
+    # Permitir algumas letras ambíguas (O->0, I->1, etc) mas só se forem minoria
+    letras_depois = [ch for ch in texto[primeiro_num:] if ch.isalpha()]
+    nums_depois = [ch for ch in texto[primeiro_num:] if ch.isdigit()]
+    if letras_depois:
+        # Se mais letras que números na parte numérica, não é galera
+        if len(letras_depois) > len(nums_depois):
+            return None
+        chars_ambig_numeros = set('OIZSGBL')
+        if not all(ch.upper() in chars_ambig_numeros for ch in letras_depois):
+            return None
+
+    # Se tem 2 letras no início e a 2ª é uma letra CLARAMENTE letra (não ambígua
+    # para números), provavelmente é formato carro AA-00-AA.
+    # Verificar: se a 2ª letra for letra segura que NÃO é ambígua como número
+    letras_seguras_nao_ambig = set('CDFHJKMNPRTUVWXYZ')
+    if len(texto) >= 2:
+        if texto[0].isalpha() and len(texto) > 1 and texto[1].isalpha():
+            segunda = texto[1].upper()
+            # Se segunda letra não é ambígua para números (como J, H) e
+            # o distrito de 2 letras não existe na lista
+            if segunda in letras_seguras_nao_ambig:
+                distrito_2l = texto[:2].upper()
+                if distrito_2l not in _DISTRITOS_GALERAS:
+                    # Pode ainda ser galera tipo AR (A + letra nao-distrito)? Não.
+                    return None
+
+    # Procurar ponto de separação entre letras e números
+    # Galeras: 1-2 letras (distrito) + 1-6 números
+    # Tentar primeiro 2 letras (evita A ser escolhido em vez de AV)
+    resultados = []
+    for i in range(min(3, len(texto)), 0, -1):  # 2, depois 1
+        letras = texto[:i]
+        nums = texto[i:]
+
+        # Corrigir ambiguidades nas letras
+        letras_corrigidas = ''
+        for ch in letras:
+            if ch.isalpha():
+                letras_corrigidas += ch
+            elif ch == '1':
+                letras_corrigidas += 'L'
+            elif ch == '0':
+                letras_corrigidas += 'O'
+            elif ch == '5':
+                letras_corrigidas += 'S'
+            elif ch == '8':
+                letras_corrigidas += 'B'
+            else:
+                letras_corrigidas += ch
+
+        # Corrigir ambiguidades nos números
+        nums_corrigidos = ''
+        num_map = str.maketrans('OIZSGBL', '0125681')
+        for ch in nums:
+            if ch.isdigit():
+                nums_corrigidos += ch
+            else:
+                nums_corrigidos += ch.translate(num_map)
+
+        nums_limpos = re.sub(r'[^0-9]', '', nums_corrigidos)
+        letras_limpas = re.sub(r'[^A-Z]', '', letras_corrigidas)
+
+        if not letras_limpas or not nums_limpos:
+            continue
+
+        if len(nums_limpos) < 1 or len(nums_limpos) > 6:
+            continue
+
+        # Verificar se o código de distrito é válido
+        distrito_valido = False
+        for distrito in _DISTRITOS_GALERAS:
+            if letras_limpas == distrito:
+                distrito_valido = True
+                break
+
+        if not distrito_valido:
+            continue
+
+        # Pontuar: preferir match exato (sem correções) e 2 letras
+        bonus = 0
+        if letras_limpas == letras:
+            bonus += 2
+        if i == 2:
+            bonus += 1  # preferir 2 letras (mais específico)
+        resultados.append((bonus, f"{letras_limpas}-{nums_limpos}"))
+
+    # Só aceitar se a parte numérica for maioritariamente números
+    # (após correção de ambiguidades, >= 80% devem ser dígitos)
+    resultados_filtrados = []
+    for bonus, fmt in resultados:
+        partes = fmt.split('-')
+        if len(partes) == 2:
+            nums = partes[1]
+            dig_count = sum(1 for c in nums if c.isdigit())
+            # Pelo menos tantos dígitos na parte numérica como no formato carro normal
+            if dig_count >= max(len(nums) - 1, 1):
+                resultados_filtrados.append((bonus, fmt))
+
+    if resultados_filtrados:
+        resultados_filtrados.sort(key=lambda x: x[0], reverse=True)
+        return resultados_filtrados[0][1]
+
+    return None
+
+
 def _melhor_formato_pt(texto):
     """
     Tenta encaixar o texto lido num dos formatos PT válidos.
     Usa grupos homogéneos e corrige caracteres ambíguos.
+    Primeiro tenta formato padrão (carro/mota), depois galeras (reboque).
     """
+    original = texto
     texto = texto.upper().replace('-', '').replace(' ', '')
 
     # Remover caracteres extra (especialmente no início/fim)
     texto = re.sub(r'[^A-Z0-9]', '', texto)
+
+    # ── Tentar formato de galeras primeiro ──
+    galera = _formato_galeras(original)
+    if galera:
+        return galera
 
     if len(texto) < 5:
         return texto
@@ -565,7 +723,6 @@ def _gerar_variantes_grupo(grupo, tipo_esperado):
     # Se tem um digito claro, priorizar interpretação númerica para esse grupo
     # Se tem letra clara, priorizar letras
     if any(c.isdigit() for c in grupo):
-        # Forçar correção numérica
         corr_force = _corrigir_grupo(grupo, 'numeros')
         if _grupo_homogeneo(corr_force):
             variantes.add((corr_force, 2, 'forcado_num'))
@@ -574,7 +731,21 @@ def _gerar_variantes_grupo(grupo, tipo_esperado):
         if _grupo_homogeneo(corr_force):
             variantes.add((corr_force, 2, 'forcado_letra'))
 
-    return list(variantes)
+    # Dar peso extra quando a variante corresponde ao tipo esperado
+    # (um grupo misto com pelo menos uma letra quase nunca é número)
+    result = []
+    for g, p, tag in variantes:
+        bonus = 0
+        if tipo_esperado == 'letras' and g.isalpha():
+            bonus = 2
+        elif tipo_esperado == 'numeros' and g.isdigit():
+            bonus = 2
+        # Se o grupo original tem letras E digitos, penalizar a conversão p/ numeros
+        if any(c.isalpha() for c in grupo) and any(c.isdigit() for c in grupo):
+            if g.isdigit():
+                bonus -= 1
+        result.append((g, p + bonus, tag))
+    return result
 
 
 def _tentar_formatos(texto):
@@ -638,6 +809,21 @@ def formatar_matricula(raw):
     return _melhor_formato_pt(raw) or raw
 
 
+def formatar_matricula_label(raw):
+    """Formata e identifica se é veículo ligeiro ou galera."""
+    if not raw:
+        return "", ""
+    texto = raw.upper().replace('-', '').replace(' ', '')
+    texto = re.sub(r'[^A-Z0-9]', '', texto)
+    result = _formato_galeras(texto)
+    if result:
+        return result, 'galera'
+    result = _melhor_formato_pt(texto)
+    if result and '-' in result:
+        return result, 'veiculo'
+    return result or raw, ''
+
+
 def processar_imagem(img_path, guardar_output=True):
     """Pipeline completa: veículo → matrícula → OCR."""
     img = cv2.imread(img_path)
@@ -683,7 +869,7 @@ def processar_imagem(img_path, guardar_output=True):
             else:
                 procs = procs + procs_agg
 
-        texto_fmt = formatar_matricula(texto)
+        texto_fmt, tipo_label = formatar_matricula_label(texto)
 
         if guardar_output:
             crop_bgr = cv2.cvtColor(crop, cv2.COLOR_RGB2BGR)
@@ -697,7 +883,8 @@ def processar_imagem(img_path, guardar_output=True):
         print(f"\n📸 Deteção #{i+1} | {det_label}{veic_label} | {w}x{h}px")
         print(f"   📖 OCR: \033[1;33m{texto if texto else '(vazio)'}\033[0m")
         if texto_fmt and texto_fmt != texto and '-' in texto_fmt:
-            print(f"   ✅ Matrícula: \033[1;32m{texto_fmt}\033[0m")
+            tipo_emoji = '🛞' if tipo_label == 'galera' else '🚗'
+            print(f"   ✅ Matrícula: \033[1;32m{texto_fmt}\033[0m {tipo_emoji}")
 
         # Desenhar na imagem
         cor = (0, 255, 0) if texto else (0, 165, 255)
